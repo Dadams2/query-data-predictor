@@ -399,15 +399,20 @@ class ContextOracle:
         return panel.iloc[order[:k]]
 
 
-def _discretise(frames: list[pd.DataFrame], extra: pd.DataFrame) -> tuple[list[pd.DataFrame], pd.DataFrame]:
-    """Price bins at the quintiles of the first observed result, applied to history and candidates.
+def _discretise(frames: list[pd.DataFrame], extra: pd.DataFrame, columns=None,
+                numeric=None) -> tuple[list[pd.DataFrame], pd.DataFrame]:
+    """Numeric bins at the quintiles of the first observed result, applied to history and candidates.
 
     Edges come from the first (broadest) result rather than the pooled history:
     equal-frequency bins over the pooled history would make its price
     distribution uniform by construction and hide any concentration.
+    The defaults are the v2 table's columns.
     """
-    edges = np.unique(frames[0][NUMERIC].quantile([.2, .4, .6, .8]).to_numpy())
-    binned = lambda f: f[COLUMNS].assign(**{NUMERIC: np.searchsorted(edges, f[NUMERIC].to_numpy(), side='right')})
+    columns = COLUMNS if columns is None else columns
+    numeric = [NUMERIC] if numeric is None else list(numeric)
+    edges = {c: np.unique(frames[0][c].quantile([.2, .4, .6, .8]).to_numpy()) for c in numeric}
+    binned = lambda f: f[columns].assign(**{c: np.searchsorted(edges[c], f[c].to_numpy(), side='right')
+                                             for c in numeric})
     return [binned(f) for f in frames], binned(extra)
 
 
@@ -417,8 +422,9 @@ class ValueProfile:
     MDI's distributional component without its concentration weights.
     """
 
-    def __init__(self, decay=.1):
+    def __init__(self, decay=.1, columns=None, numeric=None):
         self.decay = decay
+        self.columns, self.numeric = (COLUMNS if columns is None else columns), numeric
         self.results = []
 
     def observe(self, rows, query):
@@ -427,12 +433,12 @@ class ValueProfile:
     def rank(self, panel, k):
         if not self.results:
             return panel.iloc[:k]
-        history, candidates = _discretise(self.results, panel)
+        history, candidates = _discretise(self.results, panel, self.columns, self.numeric)
         n = len(history)
         scores = np.zeros(len(panel))
         for i, frame in enumerate(history):
             w = np.exp(-self.decay * (n - 1 - i))
-            for column in COLUMNS:
+            for column in self.columns:
                 share = frame[column].value_counts(normalize=True)
                 scores += w * candidates[column].map(share).fillna(0.).to_numpy()
         order = np.argsort(-scores, kind='stable')
@@ -452,29 +458,32 @@ class CompetingModels:
     Reads results only, like MDI.
     """
 
-    def __init__(self, decay=.9, smoothing=1., max_order=2):
+    def __init__(self, decay=.9, smoothing=1., max_order=2, columns=None, numeric=None, cardinality=None):
         from itertools import combinations
         self.decay, self.smoothing = decay, smoothing
-        self.hypotheses = [()] + [h for r in range(1, max_order + 1) for h in combinations(COLUMNS, r)]
+        self.columns, self.numeric, self.cardinality = (COLUMNS if columns is None else columns), numeric, cardinality
+        self.hypotheses = [()] + [h for r in range(1, max_order + 1) for h in combinations(self.columns, r)]
         self.results = []
 
     def observe(self, rows, query):
         self.results.append(rows)
 
     def _cardinality(self, column):
+        if self.cardinality is not None:
+            return self.cardinality[column]
         return 5 if column == NUMERIC else len(SCHEMA[column])
 
     def rank(self, panel, k):
         if not self.results:
             return panel.iloc[:k]
-        history, candidates = _discretise(self.results, panel)
+        history, candidates = _discretise(self.results, panel, self.columns, self.numeric)
         log_post = np.zeros(len(self.hypotheses))
         counts = [Counter() for _ in self.hypotheses]
         total = 0.
 
         def log_predictive(j, frame):
             h = self.hypotheses[j]
-            outside = sum(np.log(self._cardinality(c)) for c in COLUMNS if c not in h)
+            outside = sum(np.log(self._cardinality(c)) for c in self.columns if c not in h)
             if not h:
                 return np.full(len(frame), -outside)
             size = np.prod([self._cardinality(c) for c in h])
@@ -515,7 +524,9 @@ class RepositoryModel:
         return selected if selected is not None else panel.iloc[:0]
 
 
-def make_model(method: str, seed: int, session: Session | None = None):
+def make_model(method: str, seed: int, session: Session | None = None, schema: dict | None = None):
+    """schema (optional): {'columns', 'numeric', 'cardinality'} for tables other than the v2 one."""
+    schema = schema or {}
     config = deepcopy(MDI_CONFIG)
     config['random'] = {'random_seed': seed}
     md = config['multidimensional_interestingness']
@@ -528,9 +539,10 @@ def make_model(method: str, seed: int, session: Session | None = None):
             raise ValueError('The context oracle needs the session')
         return ContextOracle(session, seed)
     if method == 'value_profile':
-        return ValueProfile()
+        return ValueProfile(columns=schema.get('columns'), numeric=schema.get('numeric'))
     if method == 'competing_models':
-        return CompetingModels()
+        return CompetingModels(columns=schema.get('columns'), numeric=schema.get('numeric'),
+                               cardinality=schema.get('cardinality'))
     mdi_methods = ('mdi', 'mdi_original', 'association_only', 'mdi_no_novelty', 'mdi_with_delta', 'delta_only',
                    'mdi_reset', 'mdi_decay0', 'mdi_decay020')
     if method in mdi_methods:
