@@ -72,6 +72,11 @@ class Step:
     filters: tuple[Atom, ...]
     grouping: tuple[str, ...]
     mask: np.ndarray
+    # The display the action was applied to. It differs from the previous step's
+    # display when the analyst went back first.
+    parent_filters: tuple[Atom, ...] = ()
+    parent_grouping: tuple[str, ...] = ()
+    back: bool = False
 
 
 @dataclass
@@ -254,15 +259,27 @@ def load(data_dir: Path) -> tuple[dict[int, Project], list[Session]]:
     for sid, g in actions.sort_values('action_id').groupby('session_id', sort=True):
         project = projects[int(g.project_id.iloc[0])]
         steps = []
-        for _, row in g.iterrows():
-            params = json.loads(row.action_params) if row.action_params else {}
-            disp = displays.loc[row.child_display_id]
+        prev_child = None
+
+        def display_state(display_id):
+            disp = displays.loc[display_id]
             filters = tuple(_atom(f) for f in json.loads(disp.filtering)['list'])
             filters = tuple(dict.fromkeys(a for a in filters if a is not None))
             grouping = tuple(gr['field'] for gr in json.loads(disp.grouping)['list'])
+            return filters, grouping
+
+        for _, row in g.iterrows():
+            params = json.loads(row.action_params) if row.action_params else {}
+            filters, grouping = display_state(row.child_display_id)
+            if row.parent_display_id in displays.index:
+                parent_filters, parent_grouping = display_state(row.parent_display_id)
+            else:  # a few parents are missing from the log: assume the previous display
+                parent_filters, parent_grouping = (steps[-1].filters, steps[-1].grouping) if steps else ((), ())
             fld = params.get('field')
+            back = prev_child is not None and row.parent_display_id != prev_child
+            prev_child = row.child_display_id
             steps.append(Step(row.action_type, fld if fld in KEYS else None, filters, grouping,
-                              project.mask(filters)))
+                              project.mask(filters), parent_filters, parent_grouping, back))
         sessions.append(Session(int(sid), int(g.user_id.iloc[0]), project.id,
                                 str(g.solution.iloc[0]) == 'True', steps))
     return projects, sessions
@@ -298,6 +315,7 @@ class Context:
     crowd: list[tuple[np.ndarray, str]]  # other users' endpoints on this project
     rng: np.random.Generator
     llm: 'LLMProposer | None' = None
+    user_id: int | None = None  # for per-user fitting (e.g. leave-user-out beta); never a label
 
     @property
     def current(self) -> np.ndarray:
@@ -577,7 +595,7 @@ def evaluate(projects: dict[int, Project], sessions: list[Session], methods: lis
         crowd = [(m, d) for u, m, d in endpoints[s.project_id] if u != s.user_id]
         for L in range(lab.arrival + 1):
             ctx = Context(project, s.steps[:L], crowd,
-                          np.random.default_rng([s.session_id, L]), llm)
+                          np.random.default_rng([s.session_id, L]), llm, s.user_id)
             for name in methods:
                 cands = METHODS[name](ctx, k)[:k]
                 js = [jaccard(c.mask, lab.mask) for c in cands]
