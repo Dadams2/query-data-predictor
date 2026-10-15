@@ -72,20 +72,24 @@ def space(project: g.Project) -> Space:
     return _SPACES[project.id]
 
 
-def candidate_goals(ctx: g.Context, crowd: bool) -> list[tuple]:
+def candidate_goals(ctx: g.Context, crowd: bool, with_quality: bool = False):
+    """Candidate goals. With with_quality, also each goal's data evidence: the interestingness of its
+    last added predicate in its parent context (for global atoms, in the whole table). Other
+    analysts' endpoints get the pool's geometric-mean evidence."""
     p = ctx.project
-    goals: dict[tuple, None] = {}
+    goals: dict[tuple, float | None] = {}
 
-    def add(atoms):
+    def add(atoms, q=None):
         d = _norm(atoms)
         if d:
-            goals.setdefault(d, None)
+            goals.setdefault(d, q)
 
     def top(base: tuple, k: int) -> list:
         w = p.interest(p.mask(base))
         fixed = {a.field for a in base}
         order = np.argsort(-w, kind='stable')
-        return [p.vocabulary[i] for i in order if w[i] > 0 and p.vocabulary[i].field not in fixed][:k]
+        return [(p.vocabulary[i], float(w[i])) for i in order
+                if w[i] > 0 and p.vocabulary[i].field not in fixed][:k]
 
     states = [()]
     for s in reversed(ctx.history):
@@ -93,12 +97,12 @@ def candidate_goals(ctx: g.Context, crowd: bool) -> list[tuple]:
             if st not in states:
                 states.append(st)
     for st in states[:6]:
-        for a in top(st, 8):
-            add(st + (a,))
+        for a, w in top(st, 8):
+            add(st + (a,), w)
         if len(st) <= 1:
-            for a in top(st, 5):
-                for b in top(st + (a,), 5):
-                    add(st + (a, b))
+            for a, _ in top(st, 5):
+                for b, w in top(st + (a,), 5):
+                    add(st + (a, b), w)
     if crowd:
         for m, _ in ctx.crowd:
             atoms = _ENDPOINTS.get(_key(m))
@@ -107,15 +111,26 @@ def candidate_goals(ctx: g.Context, crowd: bool) -> list[tuple]:
     full = p.interest(np.ones(p.n, dtype=bool))
     for i in np.argsort(-full, kind='stable')[:20]:
         if full[i] > 0:
-            add((p.vocabulary[i],))
-    return list(goals)[:500]
+            add((p.vocabulary[i],), float(full[i]))
+    items = list(goals.items())[:500]
+    if not with_quality:
+        return [d for d, _ in items]
+    known = [q for _, q in items if q]
+    neutral = float(np.exp(np.mean(np.log(known)))) if known else 1.0
+    return [d for d, _ in items], np.array([q if q else neutral for _, q in items])
 
 
-def _recognise(ctx: g.Context, k: int, beta: float, crowd: bool) -> list[g.Candidate]:
-    goals = candidate_goals(ctx, crowd)
+GAMMA = 2.0  # weight of the data-evidence prior, as on TPC-DS
+
+
+def _recognise(ctx: g.Context, k: int, beta: float, crowd: bool, gamma: float = 0.0) -> list[g.Candidate]:
+    goals, quality = candidate_goals(ctx, crowd, with_quality=True)
     if not goals:
         return []
     post = Recogniser(space(ctx.project), beta).posterior(goals, events(ctx.history))
+    if gamma:  # data-evidence prior: P(goal) proportional to quality^gamma
+        post = post * np.maximum(quality, 1e-6) ** gamma
+        post = post / post.sum()
     order = np.argsort(-post, kind='stable')[:k]
     return [g.Candidate(' AND '.join(a.text() for a in goals[i]), ctx.project.mask(goals[i]), float(post[i]))
             for i in order]
@@ -133,8 +148,17 @@ def m_goal_recog_beta387(ctx: g.Context, k: int) -> list[g.Candidate]:
     return _recognise(ctx, k, BETA_FULL, crowd=False)
 
 
+def m_goal_recog_prior(ctx: g.Context, k: int) -> list[g.Candidate]:
+    return _recognise(ctx, k, _BETAS.get(ctx.user_id, BETA_FULL), crowd=False, gamma=GAMMA)
+
+
+def m_goal_recog_crowd_prior(ctx: g.Context, k: int) -> list[g.Candidate]:
+    return _recognise(ctx, k, _BETAS.get(ctx.user_id, BETA_FULL), crowd=True, gamma=GAMMA)
+
+
 NEW_METHODS = {'goal_recog': m_goal_recog, 'goal_recog_crowd': m_goal_recog_crowd,
-               'goal_recog_beta387': m_goal_recog_beta387}
+               'goal_recog_beta387': m_goal_recog_beta387, 'goal_recog_prior': m_goal_recog_prior,
+               'goal_recog_crowd_prior': m_goal_recog_crowd_prior}
 
 
 def prepare(projects: dict[int, g.Project], sessions: list[g.Session]) -> dict[int, float]:
