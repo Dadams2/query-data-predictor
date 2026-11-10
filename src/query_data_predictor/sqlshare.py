@@ -15,7 +15,9 @@ unsupported predicate, unknown table).
 
 Sessions are runs of consecutive readable statements by the same user over the
 same base table (a simplified form of Peralta et al.'s segmentation); a new
-table starts a new session.
+table starts a new session. With `--sessions`, statements come instead from the
+timestamped log built by `sqlshare_sessions`, in time order, and a session also
+ends where an SDSS session (30 idle minutes) ends.
 
     python -m query_data_predictor.sqlshare --data data/sqlshare/sqlshare_data_release1 --feasibility
 """
@@ -62,6 +64,7 @@ class Query:
     table: str  # base table, '[user].[name]' lower-cased
     preds: tuple[Pred, ...]
     grouping: tuple[str, ...] = ()
+    session: int = -1  # SDSS session id in the timestamped log; -1 in the release
 
 
 @dataclass
@@ -213,12 +216,18 @@ def read_views(text: str) -> dict[str, tuple[str, tuple[Pred, ...]]]:
     return views
 
 
-def parse_log(root: Path) -> tuple[list[Query], Counter, dict]:
+def parse_log(root: Path, timed: Path | None = None) -> tuple[list[Query], Counter, dict]:
+    """Readable statements from the release, or with `timed` from a `sqlshare_sessions` output directory."""
     views = read_views((root / 'view_script.txt').read_text(encoding='utf-8', errors='replace'))
-    stmts = split((root / 'queries.txt').read_text(encoding='utf-8', errors='replace'))
+    if timed is None:
+        stmts = split((root / 'queries.txt').read_text(encoding='utf-8', errors='replace'))
+        sids = [-1] * len(stmts)
+    else:
+        d = pd.read_parquet(timed / 'statements.parquet').sort_values(['session_id', 'local_rank'])
+        stmts, sids = d.statement.tolist(), d.session_id.tolist()
     tables = released_tables(root)
     out, reasons = [], Counter()
-    for i, sql in enumerate(stmts):
+    for i, (sql, sid) in enumerate(zip(stmts, sids)):
         try:
             user, table, preds, grouping = read_select(sql, views)
         except Unreadable as e:
@@ -228,7 +237,7 @@ def parse_log(root: Path) -> tuple[list[Query], Counter, dict]:
             reasons['unreleased table'] += 1
             continue
         reasons['readable'] += 1
-        out.append(Query(i, user, table, preds, grouping))
+        out.append(Query(i, user, table, preds, grouping, sid))
     return out, reasons, dict(n_statements=len(stmts), n_views=len(views), n_tables=len(set(tables.values())))
 
 
@@ -257,7 +266,7 @@ def released_tables(root: Path) -> dict[str, Path]:
 def sessions(queries: list[Query]) -> list[Session]:
     out: list[Session] = []
     for q in queries:
-        if out and out[-1].user == q.user and out[-1].table == q.table:
+        if out and out[-1].user == q.user and out[-1].table == q.table and out[-1].queries[-1].session == q.session:
             out[-1].queries.append(q)
         else:
             out.append(Session(q.user, q.table, [q]))
@@ -275,8 +284,8 @@ def qualifies(s: Session, min_steps: int = 3) -> bool:
     return first >= 1
 
 
-def feasibility(root: Path) -> dict:
-    queries, reasons, meta = parse_log(root)
+def feasibility(root: Path, timed: Path | None = None) -> dict:
+    queries, reasons, meta = parse_log(root, timed)
     ss = sessions(queries)
     ok = [s for s in ss if qualifies(s)]
     lengths = sorted(len(s.queries) for s in ok)
@@ -419,14 +428,15 @@ def _atoms(preds) -> tuple[g.Atom, ...]:
     return tuple(g.Atom(p.field, p.op, p.term) for p in preds)
 
 
-def replay(root: Path, min_steps: int = 3) -> tuple[dict[int, TableProject], list[g.Session], Counter, dict]:
+def replay(root: Path, min_steps: int = 3, timed: Path | None = None
+           ) -> tuple[dict[int, TableProject], list[g.Session], Counter, dict]:
     """Qualifying sessions as REACT-IDA sessions: one filter or group step per change of state.
 
     Consecutive statements with the same predicates and grouping are one state (a
     re-issued query with other columns is not a move). A step's field is the first
     attribute whose predicate changed.
     """
-    queries, reasons, meta = parse_log(root)
+    queries, reasons, meta = parse_log(root, timed)
     tables = released_tables(root)
     drops: Counter = Counter()
     projects: dict[int, TableProject] = {}
@@ -510,6 +520,8 @@ def rules(points: pd.DataFrame) -> list[str]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--data', type=Path, default=Path('data/sqlshare/sqlshare_data_release1'))
+    ap.add_argument('--sessions', type=Path,
+                    help='a sqlshare_sessions output directory: use its timestamped statements and SDSS sessions')
     ap.add_argument('--feasibility', action='store_true', help='parse and segment only; print the counts')
     ap.add_argument('--replay', action='store_true', help='also load the tables and label sessions; print the counts')
     ap.add_argument('--output', type=Path, help='run the evaluation and write it here')
@@ -518,12 +530,14 @@ def main(argv=None) -> int:
     logging.basicConfig(level=logging.INFO, format='%(message)s')
     logging.getLogger('sqlglot').setLevel(logging.ERROR)
     if args.feasibility:
-        print(json.dumps(feasibility(args.data), indent=1))
+        print(json.dumps(feasibility(args.data, args.sessions), indent=1))
         return 0
     if args.output is not None and args.output.exists():
         print(f'{args.output} exists; output directories are never overwritten', file=sys.stderr)
         return 1
-    projects, sess, _, meta = replay(args.data)
+    projects, sess, _, meta = replay(args.data, timed=args.sessions)
+    if args.sessions is not None:
+        meta['sessions_source'] = str(args.sessions)
     lab = {s.session_id: g.label(s, projects[s.project_id].n) for s in sess}
     arrivals = sorted(l.arrival for l in lab.values())
     meta.update(arrival_median=arrivals[len(arrivals) // 2] if arrivals else None,

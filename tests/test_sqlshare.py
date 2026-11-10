@@ -83,3 +83,9 @@ def test_sessions_split_on_user_or_table_and_qualify():
     # An endpoint already reached at the first statement gives nothing to predict.
     assert not s.qualifies(s.Session('u', 't', [Query(0, 'u', 't', (a,)), Query(1, 'u', 't', ()),
                                                  Query(2, 'u', 't', (a,))]))
+
+
+def test_a_timestamped_session_boundary_splits_a_run_on_one_table():
+    qs = [Query(0, 'u', '[u].[t]', (), (), 0), Query(1, 'u', '[u].[t]', (), (), 0),
+          Query(2, 'u', '[u].[t]', (), (), 1)]
+    assert [len(x.queries) for x in s.sessions(qs)] == [2, 1]
