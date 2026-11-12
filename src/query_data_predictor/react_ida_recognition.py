@@ -161,15 +161,18 @@ NEW_METHODS = {'goal_recog': m_goal_recog, 'goal_recog_crowd': m_goal_recog_crow
                'goal_recog_crowd_prior': m_goal_recog_crowd_prior}
 
 
-def prepare(projects: dict[int, g.Project], sessions: list[g.Session]) -> dict[int, float]:
-    """Register the methods, index endpoints by row set, and fit leave-one-user-out betas."""
+def prepare(projects: dict[int, g.Project], sessions: list[g.Session],
+            labels: dict[int, g.Label | None] | None = None) -> dict[int, float]:
+    """Register the methods, index endpoints by row set, and fit leave-one-user-out betas.
+
+    `labels` overrides the hindsight endpoints, as in `g.evaluate`."""
     g.METHODS.update(NEW_METHODS)
     for name in NEW_METHODS:
         if name not in g.TRAJECTORY_METHODS:
             g.TRAJECTORY_METHODS.append(name)
     pairs = []
     for s in sessions:
-        lab = g.label(s, projects[s.project_id].n)
+        lab = labels[s.session_id] if labels is not None else g.label(s, projects[s.project_id].n)
         if lab is None:
             continue
         _ENDPOINTS[_key(lab.mask)] = _norm(lab.filters)
