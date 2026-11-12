@@ -162,10 +162,13 @@ NEW_METHODS = {'goal_recog': m_goal_recog, 'goal_recog_crowd': m_goal_recog_crow
 
 
 def prepare(projects: dict[int, g.Project], sessions: list[g.Session],
-            labels: dict[int, g.Label | None] | None = None) -> dict[int, float]:
+            labels: dict[int, g.Label | None] | None = None, folds: int | None = None) -> dict[int, float]:
     """Register the methods, index endpoints by row set, and fit leave-one-user-out betas.
 
-    `labels` overrides the hindsight endpoints, as in `g.evaluate`."""
+    `labels` overrides the hindsight endpoints, as in `g.evaluate`. With `folds`,
+    users are grouped by `user_id mod folds` and each group's beta is fitted on
+    the other groups (for logs with thousands of users, where one fit per user
+    is quadratic)."""
     g.METHODS.update(NEW_METHODS)
     for name in NEW_METHODS:
         if name not in g.TRAJECTORY_METHODS:
@@ -179,9 +182,13 @@ def prepare(projects: dict[int, g.Project], sessions: list[g.Session],
         pairs.append((s.user_id, events(s.steps), _norm(lab.filters), s.project_id))
     spaces = {p: space(proj) for p, proj in projects.items()}
     _BETAS.clear()
+    group = (lambda u: u % folds) if folds else (lambda u: u)
+    fitted: dict[int, float] = {}
     for u in sorted({u for u, *_ in pairs}):
-        train = [(ev, goal, pid) for uu, ev, goal, pid in pairs if uu != u and ev]
-        _BETAS[u] = fit_beta(train, lambda pid: spaces[pid])
+        if group(u) not in fitted:
+            train = [(ev, goal, pid) for uu, ev, goal, pid in pairs if group(uu) != group(u) and ev]
+            fitted[group(u)] = fit_beta(train, lambda pid: spaces[pid])
+        _BETAS[u] = fitted[group(u)]
     return dict(_BETAS)
 
 

@@ -295,6 +295,7 @@ def describe(projects: dict[int, TableProject], sess: list[g.Session], meta: dic
 
 METHODS = ['random', 'current', 'crowd', 'insight_global', 'insight_context', 'predicate_relax',
            'attention_belief', 'goal_recog', 'goal_recog_crowd', 'goal_recog_prior']
+BETA_FOLDS = 10  # beta per user group, fitted on the other nine groups
 
 
 def main(argv=None) -> int:
@@ -320,7 +321,7 @@ def main(argv=None) -> int:
     if args.feasibility or args.output is None:
         return 0
     from . import react_ida_recognition as r
-    betas = r.prepare(projects, sess)
+    betas = r.prepare(projects, sess, folds=BETA_FOLDS)
     labels, points = g.evaluate(projects, sess, METHODS, args.top_k)
     labels['city'] = labels.session_id.map(lambda i: info[i]['city'])
     labels['clickout_in_destination'] = labels.session_id.map(lambda i: info[i]['clickout_in_destination'])
