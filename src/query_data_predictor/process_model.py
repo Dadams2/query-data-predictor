@@ -121,8 +121,10 @@ class LengthModel:
         from scipy import stats
         if self.family == 'lognormal':
             return stats.lognorm(s=np.exp(th[1]), scale=np.exp(th[0]))
-        n = np.exp(th[1])
-        m = np.exp(th[0])
+        # bounded: with n in the 1e16s scipy's pmf loses precision and the fit runs off to
+        # log-likelihoods above zero
+        n = np.exp(np.clip(th[1], -6.0, 8.0))
+        m = np.exp(np.clip(th[0], -6.0, 8.0))
         return stats.nbinom(n, n / (n + m))
 
     def _logp(self, th, ls: np.ndarray, censored: np.ndarray) -> np.ndarray:
