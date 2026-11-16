@@ -16,6 +16,12 @@ on top of it. A session ends when its mode emits `stop`, so session length comes
 modes' stop rates and how long the analyst stays in each mode. The first
 step's action (`start`) is not modelled; its annotations are.
 
+With `length_model='semimarkov'` the per-step `stop` is dropped: each source and strategy
+has its own distribution over session length (a discretised log-normal or a negative
+binomial), the session's length is drawn with its strategy, and the modes emit only the
+other actions. Sessions cut off by a cap (no `stop` at the end) score the length's
+survival function instead of its mass.
+
 In the pooled fit the modes' emissions are shared by all sources, while each
 source has its own initial distribution and transition matrix: the sources
 are assumed to share strategies and differ in how much they use each. Each
@@ -94,6 +100,113 @@ def split_users(seqs: list[Seq], test_share: float = 0.2, salt: str = 'process-m
     return [s for s in seqs if not test(s)], [s for s in seqs if test(s)]
 
 
+# ------------------------------------------------------------------ session length
+
+class LengthModel:
+    """Session length L >= 1 (steps before `stop`, counting the first) per source and strategy.
+
+    lognormal: P(L = l) = F(l + 1/2) - F(l - 1/2), F the log-normal CDF (and F(1/2) taken as 0).
+    negbin: L - 1 ~ NegBin(n, p). Fits are weighted maximum likelihood on expected counts,
+    shrunk towards the source's length distribution with `prior` pseudo-sessions."""
+
+    FAMILIES = ('lognormal', 'negbin')
+
+    def __init__(self, family: str, n_datasets: int, strategies: int, prior: float = 2.0):
+        assert family in self.FAMILIES, family
+        self.family, self.prior = family, prior
+        self.theta = np.zeros((n_datasets, strategies, 2))  # lognormal (mu, log sigma); negbin (log mean, log n)
+        self._cache = {}
+
+    def _dist(self, th):
+        from scipy import stats
+        if self.family == 'lognormal':
+            return stats.lognorm(s=np.exp(th[1]), scale=np.exp(th[0]))
+        n = np.exp(th[1])
+        m = np.exp(th[0])
+        return stats.nbinom(n, n / (n + m))
+
+    def _logp(self, th, ls: np.ndarray, censored: np.ndarray) -> np.ndarray:
+        """log P(L = l), or log P(L >= l) where censored."""
+        d = self._dist(th)
+        ls = np.asarray(ls, dtype=float)
+        if self.family == 'lognormal':
+            lo = np.where(ls <= 1, 0.0, d.cdf(ls - 0.5))
+            hi = np.where(censored, 1.0, d.cdf(ls + 0.5))
+            out = np.log(np.maximum(hi - lo, 1e-300))
+        else:
+            out = np.where(censored, d.logsf(ls - 2), d.logpmf(ls - 1))
+        return np.maximum(out, -700.0)
+
+    def logp(self, dataset: int, length: int, censored: bool) -> np.ndarray:
+        """Per strategy."""
+        key = (dataset, length, censored)
+        if key not in self._cache:
+            self._cache[key] = np.array([float(self._logp(self.theta[dataset, j], [length], [censored])[0])
+                                         for j in range(self.theta.shape[1])])
+        return self._cache[key]
+
+    def _mle(self, ls, cens, w, start):
+        from scipy.optimize import minimize
+        f = lambda th: -float((w * self._logp(th, ls, cens)).sum()) / w.sum()
+        r = minimize(f, start, method='Nelder-Mead', options=dict(xatol=1e-4, fatol=1e-7, maxiter=400))
+        return r.x
+
+    def init(self, data: dict, rng):
+        """data: dataset -> (lengths, censored); every strategy starts at the source's fit, its
+        scale jittered to break symmetry."""
+        self.base = {}
+        for d, (ls, cens) in data.items():
+            ls, cens = np.asarray(ls, dtype=float), np.asarray(cens, dtype=bool)
+            u, inv = np.unique(np.c_[ls, cens], axis=0, return_inverse=True)
+            w = np.bincount(inv.ravel(), minlength=len(u)).astype(float)
+            m = np.log(max(np.mean(ls), 1.0))
+            start = np.array([np.log(max(np.median(ls), 1.0)), np.log(0.8)]) if self.family == 'lognormal' \
+                else np.array([m, 0.0])
+            th = self._mle(u[:, 0], u[:, 1].astype(bool), w, start)
+            self.base[d] = (u[:, 0], u[:, 1].astype(bool), w / w.sum())
+            for j in range(self.theta.shape[1]):
+                self.theta[d, j] = th + np.array([rng.normal(0, 0.3), 0.0])
+        self._cache = {}
+
+    def update(self, counts: dict):
+        """counts: (dataset, strategy) -> {(length, censored): expected sessions}."""
+        for (d, j), c in counts.items():
+            if d not in self.base:
+                continue
+            bl, bc, bw = self.base[d]
+            keys = list(c)
+            ls = np.r_[[k[0] for k in keys], bl]
+            cens = np.r_[np.array([k[1] for k in keys], dtype=bool), bc]
+            w = np.r_[[c[k] for k in keys], self.prior * bw]
+            self.theta[d, j] = self._mle(ls, cens, w, self.theta[d, j])
+        self._cache = {}
+
+    def sample(self, dataset: int, strategy: int, rng) -> int:
+        d = self._dist(self.theta[dataset, strategy])
+        x = d.rvs(random_state=rng)
+        return int(max(1, np.rint(x))) if self.family == 'lognormal' else int(x) + 1
+
+    def to_json(self) -> dict:
+        return dict(family=self.family, prior=self.prior, theta=self.theta.tolist())
+
+    @classmethod
+    def from_json(cls, d: dict) -> 'LengthModel':
+        th = np.array(d['theta'])
+        m = cls(d['family'], th.shape[0], th.shape[1], d.get('prior', 2.0))
+        m.theta = th
+        return m
+
+    def __getstate__(self):
+        return {k: v for k, v in self.__dict__.items() if k != '_cache'} | {'_cache': {}}
+
+
+def session_length(s: 'Seq') -> tuple[int, bool]:
+    """Steps before `stop`, and whether the session was cut off (no `stop` at the end)."""
+    if len(s.action) > 1 and s.action[-1] == STOP:
+        return len(s.action) - 1, False
+    return len(s.action), True
+
+
 # ------------------------------------------------------------------ model
 
 class ProcessModel:
@@ -103,8 +216,12 @@ class ProcessModel:
     emits the same way in every strategy, so strategies differ only in how they use the modes."""
 
     def __init__(self, k: int, n_datasets: int, channels=CH, alpha: float = 5.0, seed: int = 0,
-                 strategies: int = 1, tied: bool = False):
+                 strategies: int = 1, tied: bool = False, length_model: str = 'geometric',
+                 length_family: str = 'lognormal'):
         rng = np.random.default_rng(seed)
+        self.rng = rng
+        assert length_model in ('geometric', 'semimarkov'), length_model
+        self.length_model = length_model
         self.k, self.s, self.d, self.tied = k, strategies, n_datasets, tied
         self.channels, self.alpha = list(channels), alpha
         n = k * strategies
@@ -117,6 +234,16 @@ class ProcessModel:
         self.act = rng.dirichlet(np.ones(len(ACTIONS)), size=(ne, len(SIZE_IN), len(ACTIONS)))
         self.emit = {c: rng.dirichlet(np.ones(len(CHANNELS[c])), size=ne) for c in self.channels}
         self.env = None  # P(size | dataset, previous size, action), for sampling (set_environment)
+        self.length = None
+        if length_model == 'semimarkov':
+            self.length = LengthModel(length_family, n_datasets, strategies)
+            self._drop_stop()
+            self._length_ready = False
+
+    def _drop_stop(self):
+        """Semi-Markov: lengths are drawn per strategy, so the modes never emit `stop`."""
+        self.act[..., STOP] = 0.0
+        self.act /= self.act.sum(-1, keepdims=True)
 
     @property
     def n(self) -> int:
@@ -128,6 +255,8 @@ class ProcessModel:
         T = len(s.action)
         lb = np.zeros((T, len(self.act)))
         m = s.action >= 0
+        if self.length is not None:
+            m &= s.action != STOP  # the final `stop` is the length's, not the mode's
         lb[m] += np.log(self.act[:, s.inp[m], s.prev[m], s.action[m]].T)
         for c in channels:
             o = s.obs[c]
@@ -144,6 +273,10 @@ class ProcessModel:
         alpha = np.empty((T, N))
         scale = np.empty(T)
         a = self.pi[s.dataset] * b[0]
+        if self.length is not None:  # P(length | strategy) enters with the first state
+            lw = self.length.logp(s.dataset, *session_length(s))
+            mx[0] += lw.max()
+            a = a * np.repeat(np.exp(lw - lw.max()), self.k)
         scale[0] = a.sum()
         alpha[0] = a / scale[0]
         for t in range(1, T):
@@ -169,7 +302,17 @@ class ProcessModel:
         weights = weights or {}
         trace = []
         n = self.n
+        if self.length is not None and not self._length_ready:
+            data = {}
+            for s in seqs:
+                L, c = session_length(s)
+                data.setdefault(s.dataset, ([], []))
+                data[s.dataset][0].append(L)
+                data[s.dataset][1].append(c)
+            self.length.init(data, self.rng)
+            self._length_ready = True
         for it in range(iters):
+            n_len = {}
             pi = np.full((self.d, n), 1.0)
             A = (np.ones((self.d, n, n)) + 4.0 * np.eye(n)) * self.mask
             ne = len(self.act)
@@ -183,9 +326,16 @@ class ProcessModel:
                 g = g * w
                 pi[s.dataset] += g[0]
                 A[s.dataset] += xi * w
+                if self.length is not None:
+                    key = session_length(s)
+                    for j, p in enumerate(g[0].reshape(self.s, self.k).sum(1)):
+                        c = n_len.setdefault((s.dataset, j), {})
+                        c[key] = c.get(key, 0.0) + p
                 if self.tied:
                     g = g.reshape(len(g), self.s, self.k).sum(1)  # per emission row
                 m = s.action >= 0
+                if self.length is not None:
+                    m &= s.action != STOP
                 np.add.at(n_act, (slice(None), s.inp[m], s.prev[m], s.action[m]), g[m].T)
                 for c in self.channels:
                     o = s.obs[c]
@@ -200,6 +350,9 @@ class ProcessModel:
             n2 = n_act.sum(1)
             p2 = (n2 + self.alpha * p1[:, None, :]) / (n2.sum(2, keepdims=True) + self.alpha)
             self.act = (n_act + self.alpha * p2[:, None]) / (n_act.sum(3, keepdims=True) + self.alpha)
+            if self.length is not None:
+                self._drop_stop()
+                self.length.update(n_len)
             for c in self.channels:
                 e = n_emit[c] + 0.5
                 self.emit[c] = e / e.sum(1, keepdims=True)
@@ -239,15 +392,19 @@ class ProcessModel:
                     pi=self.pi.tolist(), A=self.A.tolist(), act=self.act.tolist(),
                     emit={c: v.tolist() for c, v in self.emit.items()},
                     env=None if self.env is None else self.env.tolist(),
-                    env_first=None if self.env is None else self.env_first.tolist())
+                    env_first=None if self.env is None else self.env_first.tolist(),
+                    length_model=self.length_model,
+                    length=None if self.length is None else self.length.to_json())
 
     @classmethod
     def from_json(cls, d: dict) -> 'ProcessModel':
         """act[emission row][previous size][previous action][action]; states are strategy * k + mode,
         and a state's emission row is its mode when tied, else the state."""
         m = cls(d['k'], len(d['datasets']), list(d['channels']), strategies=d.get('strategies', 1),
-                tied=d.get('tied', False))
+                tied=d.get('tied', False), length_model=d.get('length_model', 'geometric'))
         m.pi, m.A, m.act = np.array(d['pi']), np.array(d['A']), np.array(d['act'])
+        if d.get('length') is not None:
+            m.length, m._length_ready = LengthModel.from_json(d['length']), True
         m.emit = {c: np.array(v) for c, v in d['emit'].items()}
         if d.get('env') is not None:
             m.env, m.env_first = np.array(d['env']), np.array(d['env_first'])
@@ -258,6 +415,13 @@ class ProcessModel:
         state = rng.choice(self.n, p=self.A[dataset, state])
         return state, rng.choice(len(ACTIONS), p=self.act[self.emode[state], prev_size, prev])
 
+    def draw_length(self, dataset: int, state: int, rng) -> int | None:
+        """Semi-Markov: the session's length (steps before `stop`) for the strategy of its first
+        state; None for the geometric model, where `stop` comes from `step`."""
+        if self.length is None:
+            return None
+        return self.length.sample(dataset, int(state // self.k), rng)
+
     def sample(self, dataset: int, rng, max_steps: int = 400) -> pd.DataFrame:
         """One session from the model and the source's environment: per step the strategy, mode,
         action, result size and annotations (the first step is `start`)."""
@@ -265,7 +429,11 @@ class ProcessModel:
         z = rng.choice(self.n, p=self.pi[dataset])
         prev = ACT['start']
         size = rng.choice(len(SIZE_IN), p=self.env_first[dataset])
+        L = self.draw_length(dataset, z, rng)
         for t in range(max_steps):
+            if L is not None and t == L:
+                rows.append(dict(step=t, strategy=int(z // self.k), mode=int(z % self.k), action='stop'))
+                break
             if t > 0:
                 prev_size = size
                 z, a = self.step(dataset, z, prev_size, prev, rng)
@@ -491,15 +659,17 @@ def label_checks(model: ProcessModel, datasets: list[str], seqs: list[Seq], step
 
 
 def _fit_one(job):
-    k, strategies, n_datasets, seed, seqs, channels = job
-    m = ProcessModel(k, n_datasets, channels=channels, seed=seed, strategies=strategies)
+    k, strategies, n_datasets, seed, seqs, channels, length = job
+    m = ProcessModel(k, n_datasets, channels=channels, seed=seed, strategies=strategies,
+                     length_model='geometric' if length == 'geometric' else 'semimarkov',
+                     length_family=length if length != 'geometric' else 'lognormal')
     n = np.bincount([s.dataset for s in seqs], weights=[len(s.action) for s in seqs], minlength=n_datasets)
     trace = m.fit(seqs, weights={d: n.sum() / (len(n) * n[d]) for d in range(n_datasets) if n[d] > 0})
     return m, trace[-1]
 
 
 def fit_best(jobs, workers: int) -> dict:
-    """Fit every (key, k, strategies, n_datasets, seed, seqs, channels) job; keep the best training
+    """Fit every (key, k, strategies, n_datasets, seed, seqs, channels, length) job; keep the best training
     fit per key."""
     from concurrent.futures import ProcessPoolExecutor
     best = {}
@@ -523,6 +693,8 @@ def main(argv=None) -> int:
     ap.add_argument('--workers', type=int, default=8)
     ap.add_argument('--channels', nargs='*', default=['progress', 'gap'], choices=CH,
                     help='annotations the modes emit (size is an input either way)')
+    ap.add_argument('--length-model', default='geometric', choices=['geometric', 'lognormal', 'negbin'],
+                    help='session length: geometric (per-step stop) or a semi-Markov length per strategy')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     if args.output.exists():
@@ -548,7 +720,7 @@ def main(argv=None) -> int:
 
     grid = [(st, k) for st in args.strategies for k in args.k]
     # ---- pooled fits over the grid; the choice is by held-out likelihood over all sources
-    best = fit_best([((st, k), k, st, len(datasets), r, train, args.channels)
+    best = fit_best([((st, k), k, st, len(datasets), r, train, args.channels, args.length_model)
                      for st, k in grid for r in range(args.restarts)], args.workers)
     rows = []
     for st, k in grid:
@@ -560,7 +732,7 @@ def main(argv=None) -> int:
     pooled = best[(st_best, k_best)][0]
     pooled.set_environment(seqs)
     # ---- per-source fits over the same grid, each choosing its own size
-    best = fit_best([((name, st, k), k, st, 1, r, local(by_ds(train, d)), args.channels)
+    best = fit_best([((name, st, k), k, st, 1, r, local(by_ds(train, d)), args.channels, args.length_model)
                      for d, name in enumerate(datasets) for st, k in grid for r in range(args.restarts)],
                     args.workers)
     per, per_choice = {}, {}
@@ -624,7 +796,7 @@ def main(argv=None) -> int:
     (args.output / 'model.json').write_text(json.dumps(pooled.to_json(datasets)))
     for name, m in per.items():
         (args.output / f'model-{name}.json').write_text(json.dumps(m.to_json([name])))
-    json.dump(dict(pooled=dict(strategies=st_best, k=k_best), per_source={n: dict(strategies=c[0], k=c[1])
+    json.dump(dict(length_model=args.length_model, pooled=dict(strategies=st_best, k=k_best), per_source={n: dict(strategies=c[0], k=c[1])
               for n, c in per_choice.items()}, channels=args.channels, datasets=datasets,
                    train=len(train), test=len(test),
                    real={n: {k: v for k, v in session_stats(steps[steps.dataset == n]).items() if k != 'lengths'}

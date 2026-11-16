@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pandas as pd
 
@@ -82,3 +84,34 @@ def test_process_model_separates_strategies():
     m.set_environment(seqs)
     sim = m.sample(0, np.random.default_rng(0))
     assert sim.action.iloc[0] == 'start' and sim.action.iloc[-1] == 'stop'
+
+
+def test_semimarkov_length_per_strategy():
+    """Two kinds of session that differ only in length: the semi-Markov model fits a length per
+    strategy, separates them, and samples lengths like theirs."""
+    rng = np.random.default_rng(0)
+    view, stop = pm.ACT['view'], pm.STOP
+    seqs = []
+    for i in range(200):
+        n = int(rng.integers(2, 5)) if i % 2 else int(rng.integers(30, 40))
+        act = np.r_[-1, np.full(n - 1, view), stop]
+        prev = np.r_[pm.ACT['start'], act[:-1]]
+        prev[1] = pm.ACT['start']
+        seqs.append(pm.Seq(0, str(i), str(i), act, np.full(len(act), len(pm.SIZE_IN) - 1), prev, {}))
+    m = pm.ProcessModel(1, 1, channels=[], strategies=2, seed=0, length_model='semimarkov',
+                        length_family='lognormal')
+    m.fit(seqs)
+    post = np.array([m.strategy_posterior(s) for s in seqs])
+    kinds = np.arange(len(seqs)) % 2
+    agree = (post.argmax(1) == kinds).mean()
+    assert max(agree, 1 - agree) == 1.0
+    geo = pm.ProcessModel(1, 1, channels=[], strategies=2, seed=0)
+    geo.fit(seqs)
+    assert m.loglik(seqs) > geo.loglik(seqs)
+    assert np.allclose(m.act[..., stop], 0)
+    m2 = pm.ProcessModel.from_json(json.loads(json.dumps(m.to_json(['toy']))))
+    assert np.isclose(m2.loglik(seqs), m.loglik(seqs))
+    m2.env = np.full((1, len(pm.SIZE_IN), len(pm.ACTIONS), len(pm.SIZE_IN)), 1 / len(pm.SIZE_IN))
+    m2.env_first = np.full((1, len(pm.SIZE_IN)), 1 / len(pm.SIZE_IN))
+    lengths = [len(m2.sample(0, rng)) - 1 for _ in range(400)]
+    assert np.median(lengths) > 4 and np.percentile(lengths, 25) < 6
