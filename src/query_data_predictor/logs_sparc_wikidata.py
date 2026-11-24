@@ -388,6 +388,15 @@ LICENCES = {
     'cosql': 'CC BY-SA 4.0 (yale-lily.github.io/cosql)',
     'wikidata': 'CC0 1.0 (iccl.inf.tu-dresden.de/web/Wikidata_SPARQL_Logs/en)',
 }
+SEGMENTATION = {
+    'sparc': 'one session per released interaction (question sequence)',
+    'cosql': 'one session per dialogue',
+    'wikidata': ('no user, IP or session key in the release, so no per-user inactivity rule; queries chained '
+                 'into streaks: a query joins the active streak whose last query has token Jaccard >= 0.9 '
+                 'within the previous 300 s. Dev check on 4,000 interval-1 queries: 48.6% find such a '
+                 'predecessor, against 4.1% in a window shifted back one week (an upper bound on '
+                 'chance links between different people)'),
+}
 REPLAY = {
     'sparc': 'replayed: gold SQL executed on the released SQLite databases (size, sel)',
     'cosql': 'replayed: expert SQL executed on the released SQLite databases (size, sel)',
@@ -411,7 +420,8 @@ def summarise(steps: pd.DataFrame, sessions: dict[str, list]) -> dict:
             truncated=int(sum(r.truncated for r in raws)),
             rows_known=round(float(s.rows.notna().mean()), 3),
             action_mix={k: round(float(v), 3) for k, v in g.action.value_counts(normalize=True).items()},
-            annotations_present=present, replayability=REPLAY[ds], licence=LICENCES[ds])
+            annotations_present=present, segmentation=SEGMENTATION[ds], replayability=REPLAY[ds],
+            licence=LICENCES[ds])
     return out
 
 
