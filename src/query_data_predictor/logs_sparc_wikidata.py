@@ -46,7 +46,9 @@ from urllib.parse import unquote_plus
 import numpy as np
 import pandas as pd
 
-from .exploration_logs import Atom, RawSession, RawStep, State, annotate, sparql_state, sql_state  # noqa: F401
+from .exploration_logs import (  # noqa: F401  (flatten_sparql and compact_iris are re-exported)
+    Atom, RawSession, RawStep, State, annotate, compact_iris, flatten_sparql, sparql_query_state, sparql_state,
+    sql_state)
 
 logger = logging.getLogger(__name__)
 
@@ -225,120 +227,9 @@ def wikidata_streaks(lines, window: float = 300.0, threshold: float = 0.9):
     return chains
 
 
-WD_IRI = [
-    (re.compile(r'<http://www\.wikidata\.org/entity/([QPL]\d+)>'), r'wd:\1'),
-    (re.compile(r'<http://www\.wikidata\.org/prop/direct/(P\d+)>'), r'wdt:\1'),
-    (re.compile(r'<http://www\.wikidata\.org/prop/statement/(P\d+)>'), r'ps:\1'),
-    (re.compile(r'<http://www\.wikidata\.org/prop/qualifier/(P\d+)>'), r'pq:\1'),
-    (re.compile(r'<http://www\.wikidata\.org/prop/(P\d+)>'), r'p:\1'),
-]
-
-
-def compact_iris(q: str) -> str:
-    """The release spells out every IRI (no prefixes); `sparql_state` reads the usual prefixed forms."""
-    for pat, rep in WD_IRI:
-        q = pat.sub(rep, q)
-    return q
-
-
-def _balanced(s: str, i: int, open_: str, close: str) -> int:
-    """Index just past the bracket group starting at s[i] == open_."""
-    depth = 0
-    for j in range(i, len(s)):
-        if s[j] == open_:
-            depth += 1
-        elif s[j] == close:
-            depth -= 1
-            if depth == 0:
-                return j + 1
-    return len(s)
-
-
-SPARQL_TOKEN = re.compile(r'<[^>\s]*>|"(?:[^"\\]|\\.)*"(?:\^\^\S+|@[\w-]+)?|[?$]\w+'
-                          r'|[{}()\[\];,]|\.(?!\d)|[^\s{}()\[\];,]+')
-BLOCK_WORDS = {'OPTIONAL', 'MINUS', 'UNION', 'GRAPH', 'SILENT', 'SERVICE'}
-SUBQUERY_WORDS = {'SELECT', 'DISTINCT', 'REDUCED', 'WHERE', 'LIMIT', 'OFFSET', 'ORDER', 'GROUP', 'BY', 'HAVING',
-                  'ASC', 'DESC', 'AS'}
-
-
-def flatten_sparql(q: str) -> str:
-    """Rewrite a query so `sparql_state` reads it triple by triple: its WHERE body becomes one
-    `s p o .` per triple pattern (OPTIONAL, UNION and SERVICE blocks opened up; `;` and `,`
-    lists expanded; FILTER NOT EXISTS, BIND and blank-node lists dropped), followed by the
-    VALUES and FILTER clauses (FILTERs without redundant parentheses or whitespace). Dots, semicolons, spaces and
-    '#' inside IRIs and literals become underscores (the triple pattern stops at the first three;
-    `sparql_state` drops '#' to the end of the line as a comment). Spaced property-path operators
-    keep the path's first step."""
-    m = re.search(r'\{(.*)\}', q, re.S)
-    if m is None:
-        return q
-    head, body, tail = q[:m.start()], m.group(1), q[m.end():]
-    extras, rest, i = [], [], 0
-    kw = re.compile(r'\b(FILTER|BIND|VALUES)\b', re.I)
-    while True:
-        k = kw.search(body, i)
-        if k is None:
-            rest.append(body[i:])
-            break
-        rest.append(body[i:k.start()])
-        word, j = k.group(1).upper(), k.end()
-        if word == 'VALUES':
-            b = body.find('{', j)
-            end = _balanced(body, b, '{', '}') if b >= 0 else len(body)
-            extras.append(body[k.start():end])
-        else:
-            nb = re.match(r'\s*(NOT\s+)?EXISTS\s*\{', body[j:], re.I)
-            if nb:
-                end = _balanced(body, j + nb.end() - 1, '{', '}')
-            else:
-                b = body.find('(', j)
-                end = _balanced(body, b, '(', ')') if b >= 0 else len(body)
-                if word == 'FILTER':
-                    f = body[k.start():end]
-                    for _ in range(5):
-                        f = re.sub(r'\(\s*\((.*)\)\s*\)', r'(\1)', f, flags=re.S)
-                    # no whitespace outside string literals, so no FILTER fragment reads as a triple
-                    f = ''.join(p if p.startswith('"') else re.sub(r'\s+', '', p)
-                                for p in re.split(r'("(?:[^"\\]|\\.)*")', f))
-                    extras.append(f)
-        i = end
-    triples, terms, skip_iri, skip_step = [], [], False, False
-    for tok in SPARQL_TOKEN.findall(''.join(rest)):
-        up = tok.upper()
-        if re.fullmatch(r'[*+?/|^]+', tok):
-            skip_step = skip_step or '/' in tok or '|' in tok
-            continue
-        if skip_step:
-            skip_step = False
-            continue
-        if skip_iri:
-            skip_iri = False
-            if tok.startswith('<') or ':' in tok:
-                continue
-        if tok in '()':
-            continue
-        if up in BLOCK_WORDS or up in SUBQUERY_WORDS or tok in '{}[]':
-            terms = []
-            skip_iri = up in ('SERVICE', 'GRAPH')
-        elif tok == '.':
-            terms = []
-        elif tok == ';':
-            terms = terms[:1]
-        elif tok == ',':
-            terms = terms[:2]
-        else:
-            if tok.startswith('<') or tok.startswith('"'):
-                tok = re.sub(r'[\s.;#]', '_', tok)
-            terms.append(tok)
-            if len(terms) == 3:
-                triples.append(' '.join(terms) + ' .')
-                terms = terms[:2]
-    return head + '{ ' + ' '.join(triples) + ' ' + ' '.join(extras) + ' }' + tail
-
-
 def wikidata_state(q: str) -> State:
     """`sparql_state` of a query from the release (full IRIs, nested blocks)."""
-    return sparql_state(flatten_sparql(compact_iris(q)))
+    return sparql_query_state(q)
 
 
 def _wikidata_lines(f: Path):

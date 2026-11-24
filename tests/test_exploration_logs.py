@@ -41,6 +41,32 @@ def test_sql_and_sparql_states():
     assert e.sparql_state('SELECT ?p WHERE { wd:Q42 ?p ?o }').browse
 
 
+
+def test_sparql_query_state_reads_real_sparql():
+    q = ('SELECT DISTINCT ?m ?n WHERE { ?m (wdt:P31|wdt:P122)/wdt:P279* wd:Q7269 ; wdt:P1366 wd:Q38 . '
+         '?m <http://schema.org/name> ?n . }')
+    st = e.sparql_query_state(q)
+    assert Atom('P1366', 'eq', 'Q38') in st.atoms
+    assert not st.browse
+    assert Atom('P1366', 'eq', 'Q38') not in e.sparql_state(q).atoms  # the v2 reader misses it
+    q = ('SELECT ?x ?l WHERE { ?x wdt:P31 wd:Q5 . OPTIONAL { ?x wdt:P27 wd:Q142 . } '
+         'SERVICE wikibase:label { bd:serviceParam wikibase:language "en" . } '
+         'FILTER( ?b > 1900 ) ?x wdt:P569 ?b . }')
+    st = e.sparql_query_state(q)
+    assert {Atom('P31', 'eq', 'Q5'), Atom('P27', 'eq', 'Q142'), Atom('P569', 'gt', '1900')} <= st.atoms
+
+
+def test_read_esw_parser(tmp_path):
+    q = ('SELECT ?m WHERE { ?m (wdt:P31|wdt:P122)/wdt:P279* wd:Q7269 ; wdt:P1366 wd:Q38 . }')
+    d = tmp_path / '2021' / 'workflows_executed' / 'topic'
+    d.mkdir(parents=True)
+    (d / 'w.json').write_text(json.dumps(dict(name='w1', worker='u1', search_workflow={'1': [
+        dict(query=q, execution=dict(execution_output=[1, 2]))]})))
+    (s,) = e.read_esw(tmp_path)
+    assert Atom('P1366', 'eq', 'Q38') in s.steps[0].state.atoms and s.steps[0].state.rows == 2.0
+    (s,) = e.read_esw(tmp_path, e.sparql_state)
+    assert Atom('P1366', 'eq', 'Q38') not in s.steps[0].state.atoms
+
 def test_annotate_progress_and_stop():
     a, b = Atom('x', 'eq', '1'), Atom('y', 'eq', '2')
     raw = e.RawSession('d', 's', 'u', [e.RawStep(S(rows=100), 0), e.RawStep(S(a, rows=10), 5),

@@ -112,3 +112,20 @@ def test_wikidata_state_reads_release_syntax():
                         Atom('P569', 'gt', '1900')}
     assert not st.browse
     assert wikidata_state(f'SELECT ?var1 ?var2 WHERE {{ {e}Q42> ?var1 ?var2 . }}').browse
+
+
+def test_exploration_logs_main_wires_sparc(tmp_path):
+    from query_data_predictor import exploration_logs as e
+    import pandas as pd
+    _db(tmp_path, 'navy')
+    inter = [{'utterance': 'all ships', 'query': 'SELECT * FROM ship'},
+             {'utterance': 'frigates', 'query': 'SELECT * FROM ship WHERE class = "frigate"'}]
+    (tmp_path / 'train.json').write_text(json.dumps([{
+        'database_id': 'navy', 'interaction': inter, 'final': {'utterance': 'frigates', 'query': inter[1]['query']}}]))
+    out = tmp_path / 'out'
+    assert e.main(['--output', str(out), '--sparc', str(tmp_path)]) == 0
+    steps = pd.read_parquet(out / 'steps.parquet')
+    assert (steps.user == 'sparc:train:0').all() and not steps.fit_excluded.any()
+    goals = pd.read_parquet(out / 'goals.parquet')
+    assert goals.goal.tolist() == ['frigates'] and json.loads(goals.meta[0])['final_sql'] == inter[1]['query']
+    assert e.main(['--output', str(out), '--sparc', str(tmp_path)]) == 1  # never overwrites

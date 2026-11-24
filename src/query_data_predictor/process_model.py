@@ -703,6 +703,9 @@ def main(argv=None) -> int:
         print(f'{args.output} exists; refusing to overwrite', file=sys.stderr)
         return 1
     steps = pd.read_parquet(args.steps)
+    if 'fit_excluded' in steps:  # sources the step builder flags as unfit for the model (IPUMS)
+        logger.info('excluded from the fit: %s', sorted(steps[steps.fit_excluded].dataset.unique()))
+        steps = steps[~steps.fit_excluded]
     datasets = sorted(steps.dataset.unique())
     seqs = sequences(steps, datasets)
     train, test = split_users(seqs)

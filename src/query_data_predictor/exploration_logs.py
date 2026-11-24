@@ -62,6 +62,20 @@ Sources and what they support:
     apd        Analytic Provenance Datasets, text (Mohseni et al. 2018):
                searches, document opens, notes; gap; each step carries the
                manually coded top-down or bottom-up label of its segment.
+    dopan, ipums, tableau
+               OLAP and Tableau analysis sessions (`logs_analysis`), with their
+               goals in goals.parquet. IPUMS is flagged `fit_excluded` (no
+               sizes or gaps, short sessions); `process_model` skips it.
+    sparc, cosql, wikidata
+               Multi-turn text-to-SQL sessions replayed on the Spider SQLite
+               databases, and organic Wikidata SPARQL streaks
+               (`logs_sparc_wikidata`). SParC and Wikidata have no user key, so
+               each session is its own user (for the held-out split).
+
+SPARQL (ESW, Wikidata) is read with `sparql_query_state`, which opens up
+OPTIONAL, UNION and SERVICE blocks and protects literals and IRIs before
+`sparql_state` reads the triples. exploration-logs-v1/v2 read ESW with
+`sparql_state` alone (`--esw-parser v2`).
 
     python -m query_data_predictor.exploration_logs --output artifacts/<dir> \\
         --react-ida data/react_ida --sqlshare data/sqlshare/sessions-sdss30 ...
@@ -502,18 +516,139 @@ def sparql_state(q: str) -> State:
         a for a in atoms if a.field == 'subject'})
 
 
-def read_esw(tracks_dir: Path) -> list[RawSession]:
+WD_IRI = [
+    (re.compile(r'<http://www\.wikidata\.org/entity/([QPL]\d+)>'), r'wd:\1'),
+    (re.compile(r'<http://www\.wikidata\.org/prop/direct/(P\d+)>'), r'wdt:\1'),
+    (re.compile(r'<http://www\.wikidata\.org/prop/statement/(P\d+)>'), r'ps:\1'),
+    (re.compile(r'<http://www\.wikidata\.org/prop/qualifier/(P\d+)>'), r'pq:\1'),
+    (re.compile(r'<http://www\.wikidata\.org/prop/(P\d+)>'), r'p:\1'),
+]
+
+
+def compact_iris(q: str) -> str:
+    """Wikidata IRIs in their usual prefixed forms (`wd:`, `wdt:`, `p:`, `ps:`, `pq:`), which `sparql_state` reads."""
+    for pat, rep in WD_IRI:
+        q = pat.sub(rep, q)
+    return q
+
+
+def _balanced(s: str, i: int, open_: str, close: str) -> int:
+    """Index just past the bracket group starting at s[i] == open_."""
+    depth = 0
+    for j in range(i, len(s)):
+        if s[j] == open_:
+            depth += 1
+        elif s[j] == close:
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(s)
+
+
+SPARQL_TOKEN = re.compile(r'<[^>\s]*>|"(?:[^"\\]|\\.)*"(?:\^\^\S+|@[\w-]+)?|[?$]\w+'
+                          r'|[{}()\[\];,]|\.(?!\d)|[^\s{}()\[\];,]+')
+BLOCK_WORDS = {'OPTIONAL', 'MINUS', 'UNION', 'GRAPH', 'SILENT', 'SERVICE'}
+SUBQUERY_WORDS = {'SELECT', 'DISTINCT', 'REDUCED', 'WHERE', 'LIMIT', 'OFFSET', 'ORDER', 'GROUP', 'BY', 'HAVING',
+                  'ASC', 'DESC', 'AS'}
+
+
+def flatten_sparql(q: str) -> str:
+    """Rewrite a query so `sparql_state` reads it triple by triple: its WHERE body becomes one
+    `s p o .` per triple pattern (OPTIONAL, UNION and SERVICE blocks opened up; `;` and `,`
+    lists expanded; FILTER NOT EXISTS, BIND and blank-node lists dropped), followed by the
+    VALUES and FILTER clauses (FILTERs without redundant parentheses or whitespace). Dots, semicolons, spaces and
+    '#' inside IRIs and literals become underscores (the triple pattern stops at the first three;
+    `sparql_state` drops '#' to the end of the line as a comment). Spaced property-path operators
+    keep the path's first step."""
+    m = re.search(r'\{(.*)\}', q, re.S)
+    if m is None:
+        return q
+    head, body, tail = q[:m.start()], m.group(1), q[m.end():]
+    extras, rest, i = [], [], 0
+    kw = re.compile(r'\b(FILTER|BIND|VALUES)\b', re.I)
+    while True:
+        k = kw.search(body, i)
+        if k is None:
+            rest.append(body[i:])
+            break
+        rest.append(body[i:k.start()])
+        word, j = k.group(1).upper(), k.end()
+        if word == 'VALUES':
+            b = body.find('{', j)
+            end = _balanced(body, b, '{', '}') if b >= 0 else len(body)
+            extras.append(body[k.start():end])
+        else:
+            nb = re.match(r'\s*(NOT\s+)?EXISTS\s*\{', body[j:], re.I)
+            if nb:
+                end = _balanced(body, j + nb.end() - 1, '{', '}')
+            else:
+                b = body.find('(', j)
+                end = _balanced(body, b, '(', ')') if b >= 0 else len(body)
+                if word == 'FILTER':
+                    f = body[k.start():end]
+                    for _ in range(5):
+                        f = re.sub(r'\(\s*\((.*)\)\s*\)', r'(\1)', f, flags=re.S)
+                    # no whitespace outside string literals, so no FILTER fragment reads as a triple
+                    f = ''.join(p if p.startswith('"') else re.sub(r'\s+', '', p)
+                                for p in re.split(r'("(?:[^"\\]|\\.)*")', f))
+                    extras.append(f)
+        i = end
+    triples, terms, skip_iri, skip_step = [], [], False, False
+    for tok in SPARQL_TOKEN.findall(''.join(rest)):
+        up = tok.upper()
+        if re.fullmatch(r'[*+?/|^]+', tok):
+            skip_step = skip_step or '/' in tok or '|' in tok
+            continue
+        if skip_step:
+            skip_step = False
+            continue
+        if skip_iri:
+            skip_iri = False
+            if tok.startswith('<') or ':' in tok:
+                continue
+        if tok in '()':
+            continue
+        if up in BLOCK_WORDS or up in SUBQUERY_WORDS or tok in '{}[]':
+            terms = []
+            skip_iri = up in ('SERVICE', 'GRAPH')
+        elif tok == '.':
+            terms = []
+        elif tok == ';':
+            terms = terms[:1]
+        elif tok == ',':
+            terms = terms[:2]
+        else:
+            if tok.startswith('<') or tok.startswith('"'):
+                tok = re.sub(r'[\s.;#]', '_', tok)
+            terms.append(tok)
+            if len(terms) == 3:
+                triples.append(' '.join(terms) + ' .')
+                terms = terms[:2]
+    return head + '{ ' + ' '.join(triples) + ' ' + ' '.join(extras) + ' }' + tail
+
+
+def sparql_query_state(q: str) -> State:
+    """`sparql_state` of a whole query as people write it: IRIs compacted, nested OPTIONAL, UNION
+    and SERVICE blocks opened up, FILTERs and literals made safe (`flatten_sparql`). Used for ESW
+    from exploration-logs-v3 on and for the Wikidata logs; `sparql_state` alone reads the query
+    text as it is (exploration-logs-v1/v2) and misreads these constructs."""
+    return sparql_state(flatten_sparql(compact_iris(q)))
+
+
+def read_esw(tracks_dir: Path, parser=None) -> list[RawSession]:
     """ESW executed workflows: one session per workflow, steps in execution order, rows from the logged output.
 
     The logged execution timestamps come from re-running the workflows (almost all gaps are under
-    ten seconds), so ESW steps carry no gap."""
+    ten seconds), so ESW steps carry no gap. `parser` reads a query's state: `sparql_query_state`
+    by default; `sparql_state` reproduces exploration-logs-v1/v2."""
+    parser = parser or sparql_query_state
     out = []
     for f in sorted(glob.glob(str(Path(tracks_dir) / '*' / 'workflows_executed' / '*' / '*.json'))):
         d = json.loads(Path(f).read_text())
         raw = RawSession('esw', d['name'], d['worker'])
         for task, items in sorted(d['search_workflow'].items(), key=lambda kv: int(kv[0]) if kv[0].isdigit() else 10**6):
             for x in items:
-                st = sparql_state(x['query'])
+                st = parser(x['query'])
                 e = x['execution']
                 st.rows = math.nan if e.get('execution_error') else float(len(e.get('execution_output') or []))
                 raw.steps.append(RawStep(st, math.nan, task=str(task)))
@@ -726,6 +861,41 @@ def read_apd(text_dir: Path) -> list[RawSession]:
     return out
 
 
+FIT_EXCLUDED = {'ipums': 'no result sizes, no timestamps, and sessions too short to fit strategies'}
+NO_USER_KEY = {'sparc', 'wikidata'}  # releases without a user key: each session is its own user
+
+
+def _goal_rows(dataset: str, raws) -> list[dict]:
+    """Goal metadata carried on the sessions (SParC, CoSQL) as goals.parquet rows."""
+    rows = []
+    for r in raws:
+        g = dict(getattr(r, 'goal', None) or {})
+        if not g:
+            continue
+        text = g.pop('final_question', None) or g.pop('goal', '')
+        rows.append(dict(dataset=dataset, session=r.session, user=r.user, goal=text,
+                         meta=json.dumps(g, ensure_ascii=False, default=str)))
+    return rows
+
+
+def summarise(steps: pd.DataFrame) -> dict:
+    out = {}
+    for ds, g in steps.groupby('dataset'):
+        s = g[g.action != 'stop']
+        lengths = s.groupby('session').size()
+        last = s.groupby('session').n_atoms.agg(lambda x: int(x[x > 0].iloc[-1]) if (x > 0).any() else 0)
+        out[ds] = dict(sessions=int(lengths.size), steps=int(len(s)), users=int(s.user.nunique()),
+                       length_median=float(lengths.median()), length_p90=float(lengths.quantile(0.9)),
+                       destination_predicates_median=float(last.median()),
+                       no_filter_at_end=round(float((last == 0).mean()), 3),
+                       fit_excluded=FIT_EXCLUDED.get(ds, ''),
+                       annotations={c: round(float((s[c] != '').mean()), 3)
+                                    for c in ('size', 'sel', 'gap', 'progress', 'unusual')},
+                       action_mix={k: round(float(v), 4) for k, v in
+                                   s[s.step > 0].action.value_counts(normalize=True).items()})
+    return out
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--output', type=Path, required=True)
@@ -733,17 +903,27 @@ def main(argv=None) -> int:
     ap.add_argument('--sqlshare', type=Path, help='a sqlshare_sessions output directory')
     ap.add_argument('--sdss', type=Path, help='skyserver_sessions.csv.gz')
     ap.add_argument('--esw', type=Path, help='the ESW tracks/ directory')
+    ap.add_argument('--esw-parser', choices=['query', 'v2'], default='query',
+                    help='query: sparql_query_state (default); v2: sparql_state, as in exploration-logs-v1/v2')
     ap.add_argument('--trivago', type=Path, help='the directory with train.csv and item_metadata.csv')
     ap.add_argument('--suss', type=Path, help='suss_16_17.csv')
     ap.add_argument('--rda', type=Path, help='2019_search_log_sessioned.txt')
     ap.add_argument('--apd', type=Path, help='the APD text/ directory')
+    ap.add_argument('--dopan', type=Path, help='the IM-OLAP-Sessions snapshot (logs_analysis)')
+    ap.add_argument('--ipums', type=Path, help='the IM-OLAP-Sessions snapshot; flagged fit_excluded')
+    ap.add_argument('--tableau', type=Path, help='the characterizing-eva-tableau snapshot')
+    ap.add_argument('--sparc', type=Path, help='the unpacked sparc/ folder (logs_sparc_wikidata)')
+    ap.add_argument('--cosql', type=Path, help='the unpacked cosql_dataset/ folder')
+    ap.add_argument('--wikidata', type=Path, help='a *_organic.tsv.gz file or a folder of them')
+    ap.add_argument('--wikidata-sessions', type=int, default=10_000)
     ap.add_argument('--sdss-max-steps', type=int, default=200)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     if args.output.exists():
         print(f'{args.output} exists; refusing to overwrite', file=sys.stderr)
         return 1
-    frames = []
+    from . import logs_analysis as la, logs_sparc_wikidata as lw
+    frames, goals = [], []
     if args.react_ida:
         sessions, unusual = read_react_ida(args.react_ida)
         frames.append(annotate(sessions, unusual))
@@ -752,7 +932,7 @@ def main(argv=None) -> int:
     if args.sdss:
         frames.append(annotate(read_sdss(args.sdss, args.sdss_max_steps)))
     if args.esw:
-        frames.append(annotate(read_esw(args.esw)))
+        frames.append(annotate(read_esw(args.esw, sparql_state if args.esw_parser == 'v2' else sparql_query_state)))
     if args.trivago:
         frames.append(annotate(read_trivago(args.trivago)))
     if args.suss:
@@ -761,16 +941,38 @@ def main(argv=None) -> int:
         frames.append(annotate(read_rda(args.rda)))
     if args.apd:
         frames.append(annotate(read_apd(args.apd)))
+    for name in ('dopan', 'ipums', 'tableau'):
+        if getattr(args, name):
+            sessions, g = la.load(name, getattr(args, name))
+            frames.append(annotate(sessions))
+            common = ['dataset', 'session', 'user', 'goal']
+            goals += [dict(**{c: r[c] for c in common}, meta=json.dumps(
+                {k: v for k, v in r.items() if k not in common and not (isinstance(v, float) and math.isnan(v))},
+                ensure_ascii=False, default=str)) for r in g.to_dict('records')]
+    for name, read in (('sparc', lw.read_sparc), ('cosql', lw.read_cosql),
+                       ('wikidata', lambda p: lw.read_wikidata(p, args.wikidata_sessions))):
+        if getattr(args, name):
+            raws = read(getattr(args, name))
+            frames.append(annotate(raws))
+            goals += _goal_rows(name, raws)
     for f in frames:
         logger.info('%s: %d sessions, %d steps', f.dataset.iloc[0], f.session.nunique(), len(f))
     steps = pd.concat(frames, ignore_index=True)
+    no_user = steps.dataset.isin(NO_USER_KEY) & (steps.user == '')
+    steps.loc[no_user, 'user'] = steps.dataset[no_user] + ':' + steps.session[no_user].astype(str)
+    steps['fit_excluded'] = steps.dataset.isin(FIT_EXCLUDED)
     args.output.mkdir(parents=True)
     steps.to_parquet(args.output / 'steps.parquet', index=False)
+    if goals:
+        pd.DataFrame(goals).to_parquet(args.output / 'goals.parquet', index=False)
+    summary = summarise(steps)
+    (args.output / 'summary.json').write_text(json.dumps(dict(
+        esw_parser=args.esw_parser if args.esw else None, sources=summary,
+        no_user_key=sorted(NO_USER_KEY & set(summary))), indent=1))
     mix = pd.crosstab(steps.dataset, steps.action, normalize='index').round(3)
     mix.to_csv(args.output / 'action_mix.csv')
     print(mix.to_string())
     return 0
-
 
 if __name__ == '__main__':
     sys.exit(main())
