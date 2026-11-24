@@ -569,13 +569,24 @@ def oracle(project: Project, target: np.ndarray) -> float:
 
 
 def evaluate(projects: dict[int, Project], sessions: list[Session], methods: list[str], k: int,
-             llm: LLMProposer | None = None) -> tuple[pd.DataFrame, pd.DataFrame]:
-    labels = {s.session_id: label(s, projects[s.project_id].n) for s in sessions}
-    endpoints = defaultdict(list)  # project -> (user, mask, description)
+             llm: LLMProposer | None = None, labels: dict[int, Label | None] | None = None,
+             crowd_key=None) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Score each method at every prefix up to arrival.
+
+    `labels` overrides the hindsight destination (the last filtered display) with
+    one given by the log, such as a gold answer. `crowd_key(session)` says whose
+    endpoints form a session's crowd (default: sessions on the same project); the
+    masks must then share a row space.
+    """
+    if labels is None:
+        labels = {s.session_id: label(s, projects[s.project_id].n) for s in sessions}
+    if crowd_key is None:
+        crowd_key = lambda s: s.project_id  # noqa: E731
+    endpoints = defaultdict(list)  # crowd key -> (user, mask, description)
     for s in sessions:
         lab = labels[s.session_id]
         if lab is not None:
-            endpoints[s.project_id].append((s.user_id, lab.mask, ' AND '.join(a.text() for a in lab.filters)))
+            endpoints[crowd_key(s)].append((s.user_id, lab.mask, ' AND '.join(a.text() for a in lab.filters)))
 
     label_rows, point_rows = [], []
     for s in sessions:
@@ -592,7 +603,7 @@ def evaluate(projects: dict[int, Project], sessions: list[Session], methods: lis
         ))
         if lab is None:
             continue
-        crowd = [(m, d) for u, m, d in endpoints[s.project_id] if u != s.user_id]
+        crowd = [(m, d) for u, m, d in endpoints[crowd_key(s)] if u != s.user_id]
         for L in range(lab.arrival + 1):
             ctx = Context(project, s.steps[:L], crowd,
                           np.random.default_rng([s.session_id, L]), llm, s.user_id)
