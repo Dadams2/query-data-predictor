@@ -193,7 +193,7 @@ def prepare(projects: dict[int, g.Project], sessions: list[g.Session],
 
 
 def rules(points: pd.DataFrame) -> list[str]:
-    """Pre-registered comparisons (search-paper/react-ida-recognition-prereg.md)."""
+    """Pre-registered comparisons (react-ida-recognition-prereg.md)."""
     lines = []
     for pop_name, pop in (('solved', points.solved), ('all', pd.Series(True, index=points.index))):
         for slice_name, sl in (('1 step', points.steps_before == 1), ('>=2 steps', points.steps_before >= 2)):

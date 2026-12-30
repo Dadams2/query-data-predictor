@@ -497,7 +497,7 @@ def replay(root: Path, min_steps: int = 3, timed: Path | None = None
 
 METHODS = ['random', 'current', 'crowd', 'insight_global', 'insight_context', 'predicate_relax',
            'attention_belief', 'goal_recog', 'goal_recog_beta387', 'goal_recog_prior']
-# Pre-registered comparisons (search-paper/sqlshare-prereg.md): (method, reference, slice).
+# Pre-registered comparisons (sqlshare-prereg.md): (method, reference, slice).
 RULES = [('goal_recog', 'insight_global', '1 step'), ('goal_recog', 'insight_global', '>=2 steps'),
          ('goal_recog', 'current', '1 step'), ('goal_recog', 'predicate_relax', '1 step'),
          ('goal_recog', 'predicate_relax', '>=2 steps')]

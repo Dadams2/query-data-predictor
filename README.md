@@ -255,6 +255,26 @@ bash scripts/download_skyserver_extract.sh
 .venv/bin/python tools/sdss_characterise.py --output artifacts/sdss-characterisation
 ```
 
+## Exploration Logs and Process Model (destination-prediction benchmark)
+
+The benchmark in [tpcds-destinations](https://github.com/Dadams2/tpcds-destinations)
+depends on this package for the predicate types, the in-result rankers, and the
+code that reads public exploration logs and fits a process model to them:
+
+- `exploration_logs.py` puts the logs into one action vocabulary. The readers
+  for individual logs are in `esw_log.py`, `trivago_log.py`, `sqlshare.py`,
+  `sqlshare_sessions.py`, `logs_analysis.py` and `logs_sparc_wikidata.py`.
+- `process_model.py` fits the strategies-and-modes process model that drives
+  the benchmark's log-fitted analysts.
+- `directedness.py` is the directed-session test.
+- `recognition_core.py`, `react_ida_recognition.py`, `react_ida_gonogo.py` and
+  `react_ida_calibration.py` hold the goal recogniser and its REACT-IDA
+  calibration.
+
+The logs are not redistributed. Each `scripts/download_*.sh` script fetches one
+of them from its public source. The fitted models the benchmark uses are in the
+`profiles/` folder of tpcds-destinations.
+
 ## Data Used
 
 The repository tracks workload queries rather than query results:
@@ -281,3 +301,7 @@ The reproduced SDSS benchmark uses the fixed session subset listed in
 - `scripts/reproduce_figures.sh`
 - `scripts/rerun_paper_experiments.sh`
 - `scripts/verify_artifact.sh`
+
+## Licence
+
+The code is released under the Apache License 2.0 (`LICENSE`).
