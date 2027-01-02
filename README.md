@@ -257,7 +257,7 @@ bash scripts/download_skyserver_extract.sh
 
 ## Exploration Logs and Process Model (destination-prediction benchmark)
 
-The benchmark in [tpcds-destinations](https://github.com/Dadams2/tpcds-destinations)
+The GoalTrace benchmark ([goaltrace](https://github.com/Dadams2/goaltrace))
 depends on this package for the predicate types, the in-result rankers, and the
 code that reads public exploration logs and fits a process model to them:
 
@@ -273,7 +273,7 @@ code that reads public exploration logs and fits a process model to them:
 
 The logs are not redistributed. Each `scripts/download_*.sh` script fetches one
 of them from its public source. The fitted models the benchmark uses are in the
-`profiles/` folder of tpcds-destinations.
+`profiles/` folder of goaltrace.
 
 ## Data Used
 
